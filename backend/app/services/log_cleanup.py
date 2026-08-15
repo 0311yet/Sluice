@@ -1,6 +1,7 @@
 """Keep the SQLite request log from consuming the gateway's disk space."""
 import asyncio
 import logging
+import shutil
 from pathlib import Path
 
 from sqlalchemy import delete, select, text
@@ -73,11 +74,18 @@ async def cleanup_request_logs(force: bool = False) -> bool:
                 if deleted_bytes >= bytes_to_remove:
                     break
 
-        async with engine.connect() as conn:
-            await conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
-            await conn.commit()
-            await conn.execute(text("VACUUM"))
-            await conn.commit()
+        # VACUUM needs a second copy of the database temporarily. Never let
+        # compaction consume the remaining disk space or block application
+        # startup when the database is already large.
+        free_bytes = shutil.disk_usage(path.parent).free
+        if free_bytes > _database_size() * 1.2:
+            async with engine.connect() as conn:
+                await conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+                await conn.commit()
+                await conn.execute(text("VACUUM"))
+                await conn.commit()
+        else:
+            logger.warning("Skipped VACUUM: only %.2f GB free", free_bytes / (1024 ** 3))
         logger.warning(
             "Request log cleanup removed %s rows; database size is now %.2f GB",
             deleted,
@@ -97,9 +105,10 @@ async def _cleanup_loop() -> None:
 
 async def start_cleanup_task() -> None:
     global _cleanup_task
-    await cleanup_request_logs()
     if _cleanup_task is None or _cleanup_task.done():
         _cleanup_task = asyncio.create_task(_cleanup_loop())
+        # Do not delay application startup on a multi-gigabyte database.
+        asyncio.create_task(cleanup_request_logs())
 
 
 async def stop_cleanup_task() -> None:
