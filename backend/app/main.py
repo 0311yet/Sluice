@@ -23,10 +23,14 @@ async def lifespan(app: FastAPI):
     # 启动 Provider Health 后台任务
     from app.services.provider_health import start_health_tasks
     await start_health_tasks()
+    from app.services.log_cleanup import start_cleanup_task
+    await start_cleanup_task()
     yield
     # shutdown
     from app.services.provider_health import stop_health_tasks
     await stop_health_tasks()
+    from app.services.log_cleanup import stop_cleanup_task
+    await stop_cleanup_task()
 
 
 app = FastAPI(
