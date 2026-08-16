@@ -1,6 +1,7 @@
 """Keep the SQLite request log from consuming the gateway's disk space."""
 import asyncio
 import logging
+import os
 import shutil
 from pathlib import Path
 
@@ -74,18 +75,30 @@ async def cleanup_request_logs(force: bool = False) -> bool:
                 if deleted_bytes >= bytes_to_remove:
                     break
 
-        # VACUUM needs a second copy of the database temporarily. Never let
-        # compaction consume the remaining disk space or block application
-        # startup when the database is already large.
-        free_bytes = shutil.disk_usage(path.parent).free
-        if free_bytes > _database_size() * 1.2:
+        # VACUUM INTO only needs room for the compacted database, unlike a
+        # regular VACUUM which may need another full-sized database. Replace
+        # the original inode only after the compact copy has been completed.
+        compact_path = path.with_name(f"{path.name}.compact")
+        compact_path.unlink(missing_ok=True)
+        try:
             async with engine.connect() as conn:
                 await conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
                 await conn.commit()
-                await conn.execute(text("VACUUM"))
+                await conn.execute(text(f"VACUUM INTO '{compact_path.as_posix()}'"))
                 await conn.commit()
-        else:
-            logger.warning("Skipped VACUUM: only %.2f GB free", free_bytes / (1024 ** 3))
+            compact_size = compact_path.stat().st_size
+            free_bytes = shutil.disk_usage(path.parent).free
+            if compact_size and free_bytes < compact_size * 1.2:
+                logger.warning(
+                    "Skipped database compaction: compact copy needs %.2f GB, only %.2f GB free",
+                    compact_size / (1024 ** 3),
+                    free_bytes / (1024 ** 3),
+                )
+            else:
+                engine.sync_engine.dispose()
+                os.replace(compact_path, path)
+        finally:
+            compact_path.unlink(missing_ok=True)
         logger.warning(
             "Request log cleanup removed %s rows; database size is now %.2f GB",
             deleted,
