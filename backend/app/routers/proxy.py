@@ -102,13 +102,15 @@ async def chat_completions(request: Request, session: AsyncSession = Depends(get
     if is_stream:
         code, gen, meta_container = await proxy_svc.proxy_stream_request(pool, body, sticky_platform_key_id)
         if code != 200:
-            log = proxy_svc.make_log(client_key_id, model, request_id, "failed", {
-                "latency_ms": 0, "ttft_ms": 0, "error": "All upstreams failed",
+            failure_meta = meta_container or {}
+            error_message = failure_meta.get("error") or "All upstreams failed"
+            log = proxy_svc.make_log(client_key_id, model, request_id, "failed", failure_meta or {
+                "latency_ms": 0, "ttft_ms": 0, "error": error_message,
             }, ip=ip, ua=ua, request_body=json.dumps(body), is_stream=True)
             session.add(log)
             await proxy_svc.increment_key_usage(client_key_id, 0)
             await session.commit()
-            return JSONResponse(status_code=code, content={"error": {"message": "All upstreams failed"}})
+            return JSONResponse(status_code=code, content={"error": {"message": error_message}})
 
         async def stream_with_log():
             yield_buffer = []
