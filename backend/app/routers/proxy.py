@@ -4,6 +4,7 @@
 /v1/messages         : Anthropic 格式代理（自动转 OpenAI 发给上游）
 /v1/models           : 列出可用 pool（作为 model 返回）
 """
+import asyncio
 import json
 import uuid
 
@@ -120,26 +121,32 @@ async def chat_completions(request: Request, session: AsyncSession = Depends(get
                     yield_buffer.append(chunk)
                     yield chunk
             finally:
-                meta = meta_container or {}
-                total_tokens = meta.get("total_tokens", 0)
-                pk_id = meta.get("platform_key_id")
-                resolved_model = meta.get("model", model)
-                if pk_id and total_tokens > 0:
-                    await ph.record_request(pk_id, resolved_model, total_tokens)
-                # Sticky Session：成功后绑定
-                if session_key and pk_id:
-                    proxy_svc.StickySessionManager.bind(session_key, pk_id, resolved_model)
-                async with async_session() as s:
-                    log = proxy_svc.make_log(
-                        client_key_id, model, request_id, "success", meta,
-                        ip=ip, ua=ua,
-                        request_body=json.dumps(body),
-                        response_body=b"".join(yield_buffer).decode("utf-8", errors="replace")[:5000],
-                        is_stream=True,
-                    )
-                    s.add(log)
-                    await s.commit()
-                await proxy_svc.increment_key_usage(client_key_id, total_tokens)
+                # 客户端提前断开连接会取消当前任务，导致下面的统计/落库 await
+                # 被一并取消而静默丢失（无异常日志）。用 asyncio.shield 保护，
+                # 确保这段收尾逻辑不受外层取消信号影响，能跑完。
+                async def _finalize():
+                    meta = meta_container or {}
+                    total_tokens = meta.get("total_tokens", 0)
+                    pk_id = meta.get("platform_key_id")
+                    resolved_model = meta.get("model", model)
+                    if pk_id and total_tokens > 0:
+                        await ph.record_request(pk_id, resolved_model, total_tokens)
+                    # Sticky Session：成功后绑定
+                    if session_key and pk_id:
+                        proxy_svc.StickySessionManager.bind(session_key, pk_id, resolved_model)
+                    async with async_session() as s:
+                        log = proxy_svc.make_log(
+                            client_key_id, model, request_id, "success", meta,
+                            ip=ip, ua=ua,
+                            request_body=json.dumps(body),
+                            response_body=b"".join(yield_buffer).decode("utf-8", errors="replace")[:5000],
+                            is_stream=True,
+                        )
+                        s.add(log)
+                        await s.commit()
+                    await proxy_svc.increment_key_usage(client_key_id, total_tokens)
+
+                await asyncio.shield(_finalize())
 
         return StreamingResponse(stream_with_log(), media_type="text/event-stream")
 
@@ -339,24 +346,29 @@ async def anthropic_messages(request: Request, session: AsyncSession = Depends(g
                     yield_buffer.append(converted)
                     yield converted
             finally:
-                meta = meta_container or {}
-                total_tokens = meta.get("total_tokens", 0)
-                pk_id = meta.get("platform_key_id")
-                resolved_model = meta.get("model", model)
-                if pk_id and total_tokens > 0:
-                    await ph.record_request(pk_id, resolved_model, total_tokens)
-                if session_key and pk_id:
-                    proxy_svc.StickySessionManager.bind(session_key, pk_id, resolved_model)
-                async with async_session() as s:
-                    combined = b"".join(yield_buffer).decode("utf-8", errors="replace")[:5000]
-                    log = proxy_svc.make_log(
-                        client_key_id, model, request_id, "success", meta,
-                        ip=ip, ua=ua, request_body=raw_request_body,
-                        response_body=combined, is_stream=True,
-                    )
-                    s.add(log)
-                    await s.commit()
-                await proxy_svc.increment_key_usage(client_key_id, total_tokens)
+                # 见上方 chat_completions 里的同款注释：用 asyncio.shield
+                # 防止客户端提前断流时统计/落库被取消信号打断而静默丢失。
+                async def _finalize():
+                    meta = meta_container or {}
+                    total_tokens = meta.get("total_tokens", 0)
+                    pk_id = meta.get("platform_key_id")
+                    resolved_model = meta.get("model", model)
+                    if pk_id and total_tokens > 0:
+                        await ph.record_request(pk_id, resolved_model, total_tokens)
+                    if session_key and pk_id:
+                        proxy_svc.StickySessionManager.bind(session_key, pk_id, resolved_model)
+                    async with async_session() as s:
+                        combined = b"".join(yield_buffer).decode("utf-8", errors="replace")[:5000]
+                        log = proxy_svc.make_log(
+                            client_key_id, model, request_id, "success", meta,
+                            ip=ip, ua=ua, request_body=raw_request_body,
+                            response_body=combined, is_stream=True,
+                        )
+                        s.add(log)
+                        await s.commit()
+                    await proxy_svc.increment_key_usage(client_key_id, total_tokens)
+
+                await asyncio.shield(_finalize())
 
         return StreamingResponse(
             stream_with_log(),
