@@ -243,7 +243,7 @@ async def health_platforms(session: AsyncSession = Depends(get_session)):
             total_rpd = 0
             total_tpm = 0
             total_tpd = 0
-            for model, win in state.windows.items():
+            for model, win in list(state.windows.items()):
                 total_rpm += win.count(60)
                 total_rpd += win.count(86400)
                 total_tpm += win.tokens(60)
