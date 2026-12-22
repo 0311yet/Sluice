@@ -181,6 +181,22 @@ class PlatformKeyHealthState:
         self.cooldown_until = time.time() + dur.total_seconds()
         return dur
 
+    def record_failure(self, status_code: Optional[int] = None, kind: str = ""):
+        """非 429 的上游失败：也要让该 Key 降权，否则 Health 页看不出来也不会回退。
+
+        - 401/403：上游 Key 失效/无权限，冷却 30s + 惩罚 +2，后续请求直接绕过它
+        - 5xx / 超时 / 网络错误：短冷却 5s + 惩罚 +1，订单优先级降低
+        """
+        now = time.time()
+        if status_code in (401, 403):
+            self.penalty_score = min(10, self.penalty_score + 2)
+            until = now + 30
+        else:
+            self.penalty_score = min(10, self.penalty_score + 1)
+            until = now + 5
+        self.cooldown_until = max(self.cooldown_until or 0, until)
+        self._success_streak = 0
+
     def record_success(self):
         """成功请求：惩罚分 -1，连续 5 次成功后 strike -1（避免永久僵在高级别）"""
         if self.penalty_score > 0:
