@@ -191,7 +191,7 @@ pytest -q
 |---|---|---|
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `PORT` | `8080` | 监听端口 |
-| `DATABASE_URL` | `sqlite+aiosqlite:////app/data/ai_gateway.db` | 数据库 |
+| `DATABASE_URL` | `sqlite+aiosqlite:////app/data/sluice.db` | 数据库 |
 | `ADMIN_PASSWORD` | 无（必填） | 管理后台登录密码；未设置时应用拒绝启动 |
 | `UPSTREAM_TIMEOUT` | `120` | 上游请求超时（秒） |
 | `STRICT_POOL_BINDING` | `false` | `true` 时已绑定模型池的客户端 Key 只能调用该池 |
