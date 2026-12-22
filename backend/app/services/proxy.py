@@ -51,6 +51,15 @@ def format_upstream_failure(failure_type: str, label: str, key_id: int, status_c
     return f"{failure_type}: {label} (key {key_id}){suffix}"
 
 
+# 这些状态码属于「上游/Key 自身问题」，应当回退到下一个候选 Key，而不是透传给客户端。
+# 注意 400/413/422 等参数类错误是客户端请求本身的问题，换 Key 也没用，直接返回。
+RETRYABLE_UPSTREAM_STATUS = {401, 403, 404, 408, 409, 425}
+
+
+def is_retryable_upstream_status(status_code: int) -> bool:
+    return status_code in RETRYABLE_UPSTREAM_STATUS or 500 <= status_code <= 599
+
+
 async def authenticate_client(
     session: AsyncSession,
     authorization: str,
@@ -83,12 +92,19 @@ def check_model_allowed(client_key: ClientKey, model: str) -> bool:
 
 
 async def resolve_pool_for_key(session: AsyncSession, client_key: ClientKey, model: str) -> Optional[Pool]:
-    """从 client_key 绑定的 pool 找到实际的 Pool 实例"""
+    """从 client_key 绑定的 pool 找到实际的 Pool 实例
+
+    - 绑定池包含请求模型时使用绑定池
+    - STRICT_POOL_BINDING=true 时，已绑定池的 Key 不允许跨池调用（默认 false 保持旧行为：
+      绑定池不包含请求模型时回退到同名活跃池）
+    """
     pool = client_key.pool
     if pool and pool.is_active and any(
         item.is_active and item.model == model for item in pool.pool_items
     ):
         return pool
+    if settings.STRICT_POOL_BINDING and getattr(client_key, "pool_id", None):
+        return None
     result = await session.execute(
         select(Pool)
         .options(selectinload(Pool.pool_items))
@@ -217,18 +233,24 @@ async def proxy_json_request(
                     await ph.record_request(platform_key_id, pool_item.model, tokens=0)
                     last_error = format_upstream_failure("upstream_rate_limited", state.key_label, platform_key_id, 429)
                     continue
-                else:
+                elif is_retryable_upstream_status(resp.status_code):
+                    # 401/403（Key 失效）、404、5xx 等属于上游/Key 自身问题 → 记入健康状态并回退
+                    state.record_failure(resp.status_code)
                     failure_type = classify_upstream_failure(resp.status_code)
                     last_error = format_upstream_failure(failure_type, pool_item.key_label, platform_key_id, resp.status_code)
-                    # Client/authentication errors are deterministic; do not hide them as 502.
-                    if 400 <= resp.status_code < 500:
-                        return resp.status_code, {"error": {"message": last_error}}, _make_meta(
-                            pool_item, platform_key_id, fallback_count, start, ttft=ttft, error=last_error
-                        )
                     continue
+                else:
+                    # 其余 4xx（400/413/422 等参数或内容错误）与客户端请求相关，换 Key 无用，直接返回
+                    failure_type = classify_upstream_failure(resp.status_code)
+                    last_error = format_upstream_failure(failure_type, pool_item.key_label, platform_key_id, resp.status_code)
+                    return resp.status_code, {"error": {"message": last_error}}, _make_meta(
+                        pool_item, platform_key_id, fallback_count, start, ttft=ttft, error=last_error
+                    )
         except httpx.TimeoutException:
+            state.record_failure(kind="timeout")
             last_error = format_upstream_failure("upstream_timeout", pool_item.key_label, platform_key_id)
         except Exception as e:
+            state.record_failure(kind="network")
             failure_type = classify_upstream_failure(exc=e)
             last_error = f"{failure_type}: {pool_item.key_label} (key {platform_key_id}) error: {str(e)}"
 
@@ -329,6 +351,8 @@ async def proxy_stream_request(
                     finally:
                         await resp.aclose()
                         await client.aclose()
+                        # 上游返回 200 且流正常结束/中断（客户端断开）都视为该 Key 本次可用
+                        state.record_success()
                         total = last_usage.get("total_tokens", 0)
                         pt = last_usage.get("prompt_tokens")
                         if pt is None:
@@ -350,20 +374,28 @@ async def proxy_stream_request(
                 await resp.aclose()
                 await client.aclose()
                 continue
+            elif is_retryable_upstream_status(resp.status_code):
+                await resp.aread()
+                await resp.aclose()
+                await client.aclose()
+                state.record_failure(resp.status_code)
+                failure_type = classify_upstream_failure(resp.status_code)
+                last_error = format_upstream_failure(failure_type, pool_item.key_label, platform_key_id, resp.status_code)
+                continue
             else:
                 await resp.aread()
                 await resp.aclose()
                 await client.aclose()
                 failure_type = classify_upstream_failure(resp.status_code)
                 last_error = format_upstream_failure(failure_type, pool_item.key_label, platform_key_id, resp.status_code)
-                if 400 <= resp.status_code < 500:
-                    return resp.status_code, None, _make_meta(
-                        pool_item, platform_key_id, fallback_count, start, ttft=ttft, error=last_error
-                    )
-                continue
+                return resp.status_code, None, _make_meta(
+                    pool_item, platform_key_id, fallback_count, start, ttft=ttft, error=last_error
+                )
         except httpx.TimeoutException:
+            state.record_failure(kind="timeout")
             last_error = format_upstream_failure("upstream_timeout", pool_item.key_label, platform_key_id)
         except Exception as e:
+            state.record_failure(kind="network")
             failure_type = classify_upstream_failure(exc=e)
             last_error = f"{failure_type}: {pool_item.key_label} (key {platform_key_id}) error: {str(e)}"
 
