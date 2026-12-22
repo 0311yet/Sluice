@@ -102,3 +102,49 @@
 - 管理端模型池页面能看到平台模型
 - 两个平台配置同名模型后，同名池包含两个路由成员
 - 删除或禁用一个平台后，剩余平台仍能参与路由
+
+---
+
+# 2026-12-22 协议兼容与安全加固
+
+## 修复内容
+
+### 1. Anthropic 兼容层（新增 `app/services/anthropic_compat.py`）
+
+- `_first_user_message` 原来用 `"/v1/messages" in str(body)` 判断格式，判断对象是请求体而不是路径，分支永远不成立；改为 `extract_first_user_text(body)` 直接按消息结构提取首条 user 文本
+- `anthropic_to_openai` 补齐：顶层 `system`（字符串或 block 数组）、`tools`（`input_schema` → `parameters`）、`tool_choice`（auto / any → required / none / tool）、assistant 的 `tool_use` → OpenAI `tool_calls`、user 的 `tool_result` → `role: tool` 消息、base64/url 图片、`temperature` / `top_p` / `stop_sequences`
+- `openai_to_anthropic` 补齐 `tool_calls` → `tool_use` 块，`finish_reason=tool_calls` → `stop_reason=tool_use`
+- 流式转换改为有状态的 `AnthropicStreamConverter`：
+  - 按行缓冲，跨网络 chunk 的半行 SSE 不再丢
+  - 使用增量 UTF-8 解码器，多字节字符被字节边界切断也不会乱码
+  - 输出完整事件序列 `message_start → content_block_start → content_block_delta* → content_block_stop → message_delta → message_stop`
+  - 支持流式 `tool_calls`（`input_json_delta`）
+- `/v1/messages` 同时接受 `x-api-key` 与 `Authorization: Bearer` 两种鉴权头；错误响应使用 Anthropic error 结构并保留真实状态码
+
+### 2. 上游回退与健康状态（`services/proxy.py`、`services/provider_health.py`）
+
+- 原来 400–499 一律直接返回客户端：上游 `401/403`（Key 失效）不会回退。现在拆分为：
+  - 回退并记健康状态：`401/403`（冷却 30s + 惩罚 +2）、`404/408/409/425`、`5xx`、超时/网络错误（短冷却 5s + 惩罚 +1）
+  - 直接返回客户端：其余 4xx（400/413/422 等请求本身的问题）
+- 流式成功后调用 `record_success()`，Health 页才能看到成功恢复
+
+### 3. 安全加固
+
+- `ADMIN_PASSWORD` 去掉默认值 `admin123`：未配置时 `lifespan` 直接抛错拒绝启动；`docker-compose.yml` 改为 `${ADMIN_PASSWORD:?...}` 必填
+- 鉴权比较改为 `hmac.compare_digest`；`ADMIN_PASSWORD` 为空时一律拒绝
+- `/admin/login` 增加按 IP 的失败限速：5 分钟内失败 5 次返回 429 + `Retry-After`
+- `/v1/models` 需要有效的客户端 Key
+- 新增 `STRICT_POOL_BINDING`（默认 false）：true 时已绑定池的 Key 不允许按模型名回退到其它同名活跃池
+
+### 4. 构建与文档
+
+- `Dockerfile` 改为多阶段构建：`node:22-alpine` 内 `pnpm install --frozen-lockfile && pnpm build`，不再依赖仓库里可能过期的 `frontend/dist`
+- README 更新为当前 Platform + PlatformKey 架构（11 张表、新配置项、安全说明、测试命令）
+- 新增 `backend/tests/`（pytest，18 个用例）：协议转换、流式跨 chunk 切分、401/5xx 回退、400 直接返回、登录限速等
+
+## 遗留 / 未改
+
+- Platform Key / Client Key / 请求日志正文仍是 SQLite 明文存储（文档已标注）
+- 轮询位置、登录失败计数、粘性会话仍在进程内存，多 worker 部署需换共享存储
+- `frontend/dist` 仍保留在仓库中（本地非 Docker 运行可用），生产镜像已改为现场构建
+- 未引入 Alembic，仍是手写兼容迁移
