@@ -508,7 +508,7 @@ async def list_available_models(session: AsyncSession) -> list:
     q = select(Pool).where(Pool.is_active == True).order_by(Pool.name)
     pools = (await session.execute(q)).scalars().all()
     return [
-        {"id": p.name, "object": "model", "owned_by": "ai-gateway"}
+        {"id": p.name, "object": "model", "owned_by": "sluice"}
         for p in pools
     ]
 
