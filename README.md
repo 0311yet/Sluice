@@ -1,4 +1,6 @@
-# AI API Gateway
+# Sluice
+
+> 水闸——按策略控制流量、按 Key 分流的多上游模型池网关。
 
 一个轻量级的 AI API 网关，支持多上游平台、模型池路由、客户端 Key 管理，同时兼容 OpenAI 和 Anthropic 两种 API 格式。前端 Vue 3 + Naive UI，后端 FastAPI + SQLite，单容器部署。
 
@@ -31,7 +33,7 @@
 ## 目录结构
 
 ```
-ai_api/
+sluice/
 ├── Dockerfile                  # 多阶段构建：Node 构建前端 → Python 运行后端
 ├── docker-compose.yml          # 生产部署编排
 ├── backend/
