@@ -32,7 +32,7 @@ function logout() {
     <aside class="app-sidebar w-[244px] shrink-0 bg-surface-container-low border-r border-border flex flex-col py-5 px-3 z-50">
       <div class="flex items-center gap-3 mb-8 px-3">
         <div class="brand-mark w-9 h-9 rounded-xl flex items-center justify-center shrink-0"><span class="material-symbols-outlined text-white text-[19px]">bolt</span></div>
-        <div><div class="font-semibold text-[14px] leading-tight tracking-tight">Relay Console</div><div class="text-[11px] text-text-secondary leading-tight mt-0.5">AI infrastructure</div></div>
+        <div><div class="font-semibold text-[14px] leading-tight tracking-tight">Sluice</div><div class="text-[11px] text-text-secondary leading-tight mt-0.5">AI infrastructure</div></div>
       </div>
       <nav class="flex-1 flex flex-col gap-6">
         <div v-for="group in navGroups" :key="group.label">
@@ -45,7 +45,7 @@ function logout() {
         </div>
       </nav>
       <div class="mt-auto pt-4 border-t border-border flex flex-col gap-3">
-        <div class="px-3 py-2 text-[11px] text-text-secondary flex items-center gap-2"><span class="status-dot"></span>Gateway operational</div>
+        <div class="px-3 py-2 text-[11px] text-text-secondary flex items-center gap-2"><span class="status-dot"></span>Sluice operational</div>
         <button class="w-full text-left px-3 py-2 rounded-lg text-on-surface-variant hover:text-text-primary hover:bg-surface-container-high transition-colors text-[13px] flex items-center gap-3" @click="logout"><span class="material-symbols-outlined text-[20px]">logout</span>Sign out</button>
       </div>
     </aside>
