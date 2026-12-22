@@ -1,5 +1,5 @@
 {
-  "name": "frontend",
+  "name": "sluice-frontend",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -13,7 +13,7 @@
     "axios": "^1.18.1",
     "echarts": "^6.1.0",
     "naive-ui": "^2.44.1",
-    "pinia": "^4.0.2",
+    "pinia": "^0.4.2",
     "vue": "^3.5.39",
     "vue-echarts": "^8.0.1",
     "vue-router": "^4.6.4"

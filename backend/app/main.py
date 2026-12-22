@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="AI API Gateway",
+    title="Sluice",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -69,7 +69,7 @@ app.include_router(platforms.router)
 
 @app.get("/healthz")
 async def health():
-    return {"status": "ok", "service": "ai-api-gateway"}
+    return {"status": "ok", "service": "sluice"}
 
 
 # 生产环境：挂载前端静态文件（Vite 构建产物）

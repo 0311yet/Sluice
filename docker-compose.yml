@@ -1,9 +1,9 @@
 services:
-  ai-gateway:
+  sluice:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: ai-gateway
+    container_name: sluice
     restart: unless-stopped
     ports:
       - "8080:8080"
