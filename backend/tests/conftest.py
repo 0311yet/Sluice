@@ -8,4 +8,4 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 os.environ.setdefault("ADMIN_PASSWORD", "test-admin-password")
-os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///./test_gateway.db")
+os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///./test_sluice.db")

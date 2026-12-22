@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     PORT: int = 8080
 
     # 数据库
-    DATABASE_URL: str = "sqlite+aiosqlite:///./ai_gateway.db"
+    DATABASE_URL: str = "sqlite+aiosqlite:///./sluice.db"
 
     # 管理后台密码（单密码登录）
     # 不再提供默认值：为空时应用拒绝启动，避免线上跑在 admin123 上

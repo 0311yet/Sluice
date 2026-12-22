@@ -19,7 +19,7 @@ build/
 *.db-journal
 *.sqlite
 *.sqlite3
-ai_gateway.db
+sluice.db
 
 # Logs
 *.log

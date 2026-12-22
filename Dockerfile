@@ -24,7 +24,7 @@ COPY --from=frontend-build /web/dist ./static
 # 数据持久化目录
 RUN mkdir -p /app/data
 ENV STATIC_DIR=/app/static
-ENV DATABASE_URL=sqlite+aiosqlite:////app/data/ai_gateway.db
+ENV DATABASE_URL=sqlite+aiosqlite:////app/data/sluice.db
 
 EXPOSE 8080
 
