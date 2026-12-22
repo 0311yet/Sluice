@@ -16,6 +16,11 @@ from app.routers import auth, providers, pools, keys, logs, stats, proxy, health
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期：启动时初始化数据库 + 启动后台任务"""
+    if not settings.ADMIN_PASSWORD:
+        raise RuntimeError(
+            "ADMIN_PASSWORD is not configured. Set the ADMIN_PASSWORD environment variable "
+            "(or backend/.env) to a strong password before starting the gateway."
+        )
     await init_db()
     # Backfill pools for platform models created before automatic pool sync.
     async with async_session() as session:
