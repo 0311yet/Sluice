@@ -1,8 +1,8 @@
 """代理路由 - OpenAI 兼容接口 + Anthropic /v1/messages
 
 /v1/chat/completions : 代理聊天请求（流式 + 非流式）
-/v1/messages         : Anthropic 格式代理（自动转 OpenAI 发给上游）
-/v1/models           : 列出可用 pool（作为 model 返回）
+/v1/messages         : Anthropic 格式代理（自动转 OpenAI 发给上游，再转回 Anthropic 响应）
+/v1/models           : 列出可用 pool（作为 model 返回，需要客户端 Key）
 """
 import asyncio
 import json
@@ -15,6 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_session, async_session
 from app.services import proxy as proxy_svc
 from app.services import provider_health as ph
+from app.services.anthropic_compat import (
+    AnthropicStreamConverter,
+    anthropic_to_openai,
+    extract_first_user_text,
+    openai_to_anthropic,
+)
 
 router = APIRouter(prefix="/v1", tags=["proxy"])
 
@@ -23,30 +29,38 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
-def _first_user_message(body: dict) -> str:
-    """从请求体里提取第一条用户消息内容（用于 sticky session key）"""
-    if "/v1/messages" in str(body):
-        # Anthropic 格式
-        for msg in body.get("messages", []):
-            if msg.get("role") == "user":
-                content = msg.get("content", "")
-                if isinstance(content, str):
-                    return content
-                if isinstance(content, list):
-                    return "".join(b.get("text", "") for b in content if b.get("type") == "text")
-    elif "/v1/chat/completions" in str(body):
-        # OpenAI 格式
-        for msg in body.get("messages", []):
-            if msg.get("role") == "user":
-                return str(msg.get("content", ""))
+def _auth_header(request: Request) -> str:
+    """兼容 OpenAI（Authorization: Bearer）与 Anthropic（x-api-key）两种鉴权头。"""
+    auth = request.headers.get("authorization", "")
+    if auth:
+        return auth
+    api_key = request.headers.get("x-api-key", "")
+    if api_key:
+        return f"Bearer {api_key}"
     return ""
+
+
+def _anthropic_error_type(status_code: int) -> str:
+    if status_code in (401, 403):
+        return "authentication_error"
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code == 404:
+        return "not_found_error"
+    if 400 <= status_code < 500:
+        return "invalid_request_error"
+    return "api_error"
 
 
 @router.get("/models")
 async def get_models(request: Request, session: AsyncSession = Depends(get_session)):
     """列出所有 active 的 pool 作为可用 model（支持 OpenAI / Anthropic 格式协商）"""
+    client_key = await proxy_svc.authenticate_client(session, _auth_header(request))
+    if not client_key:
+        raise HTTPException(401, "Invalid client key")
+
     pools = await proxy_svc.list_available_models(session)
-    
+
     # Anthropic 客户端发 anthropic-version header，返回 Anthropic 格式
     is_anthropic = "anthropic-version" in request.headers
     if is_anthropic:
@@ -65,8 +79,7 @@ async def get_models(request: Request, session: AsyncSession = Depends(get_sessi
 
 @router.post("/chat/completions")
 async def chat_completions(request: Request, session: AsyncSession = Depends(get_session)):
-    auth = request.headers.get("authorization", "")
-    client_key = await proxy_svc.authenticate_client(session, auth)
+    client_key = await proxy_svc.authenticate_client(session, _auth_header(request))
     if not client_key:
         raise HTTPException(401, "Invalid client key")
 
@@ -83,7 +96,7 @@ async def chat_completions(request: Request, session: AsyncSession = Depends(get
 
     # Sticky Session：解析
     ip = _client_ip(request)
-    first_msg = _first_user_message(body)
+    first_msg = extract_first_user_text(body)
     is_stream = body.get("stream", False)
     multi_turn = proxy_svc.is_multi_turn(body.get("messages", []))
     session_key = None
@@ -174,111 +187,12 @@ async def chat_completions(request: Request, session: AsyncSession = Depends(get
 
 
 # ---------- Anthropic /v1/messages 支持 ----------
-
-def _anthropic_to_openai(body: dict) -> dict:
-    """Anthropic /v1/messages 格式 → OpenAI /v1/chat/completions 格式"""
-    messages = body.get("messages", [])
-    openai_messages = []
-    for msg in messages:
-        role = msg.get("role")
-        content_raw = msg.get("content", "")
-        if isinstance(content_raw, list):
-            text = "".join(b.get("text", "") for b in content_raw if b.get("type") == "text")
-        else:
-            text = content_raw
-        if role == "assistant":
-            openai_messages.append({"role": "assistant", "content": text})
-        elif role == "user":
-            openai_messages.append({"role": "user", "content": text})
-        elif role == "system":
-            openai_messages.append({"role": "system", "content": text})
-    return {
-        "model": body.get("model", "auto"),
-        "messages": openai_messages,
-        "max_tokens": body.get("max_tokens", 1024),
-        "stream": body.get("stream", False),
-    }
-
-
-def _finish_reason_to_stop_reason(reason: str) -> str:
-    mapping = {
-        "stop": "end_turn",
-        "length": "max_tokens",
-        "content_filter": "content_filter",
-        "tool_calls": "end_turn",
-    }
-    return mapping.get(reason, "end_turn")
-
-
-def _openai_to_anthropic(resp_data: dict, model: str, request_id: str) -> dict:
-    """OpenAI chat completion → Anthropic message 格式"""
-    choice = (resp_data.get("choices") or [{}])[0]
-    msg = choice.get("message", {})
-    content_raw = msg.get("content", "")
-    if isinstance(content_raw, str):
-        anthropic_content = [{"type": "text", "text": content_raw}]
-    else:
-        anthropic_content = content_raw
-    usage = resp_data.get("usage", {})
-    return {
-        "id": f"msg_{request_id[:8]}",
-        "type": "message",
-        "role": "assistant",
-        "content": anthropic_content,
-        "model": model,
-        "stop_reason": _finish_reason_to_stop_reason(choice.get("finish_reason", "stop")),
-        "stop_sequence": None,
-        "usage": {
-            "input_tokens": usage.get("prompt_tokens", 0),
-            "output_tokens": usage.get("completion_tokens", 0),
-        },
-        "created": resp_data.get("created", 0),
-    }
-
-
-def _stream_openai_to_anthropic(raw_bytes: bytes, model: str) -> bytes:
-    """OpenAI SSE 流 → Anthropic event stream"""
-    text = raw_bytes.decode("utf-8", errors="replace")
-    out_lines = []
-    for line in text.split("\n"):
-        if not line.startswith("data: "):
-            continue
-        payload = line[6:].strip()
-        if payload == "[DONE]":
-            out_lines.append("event: message_stop\ndata: {}")
-            continue
-        try:
-            obj = json.loads(payload)
-        except json.JSONDecodeError:
-            continue
-        choice = (obj.get("choices") or [{}])[0]
-        delta = choice.get("delta", {})
-        finish = choice.get("finish_reason")
-        if delta.get("role"):
-            out_lines.append(
-                'event: content_block_start\n'
-                'data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}'
-            )
-        if delta.get("content"):
-            safe = json.dumps(delta["content"])
-            out_lines.append(
-                f"event: content_block_delta\n"
-                f"data: {{\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {{\"type\": \"text_delta\", \"text\": {safe}}}}}"
-            )
-        if finish:
-            out_lines.append(
-                f"event: message_delta\n"
-                f"data: {{\"type\": \"message_delta\", \"index\": 0, \"delta\": {{\"stop_reason\": {json.dumps(_finish_reason_to_stop_reason(finish))}}}}}"
-            )
-            out_lines.append("event: message_stop\ndata: {}")
-    return ("\n".join(out_lines) + "\n").encode("utf-8")
-
+# 协议转换逻辑集中在 app/services/anthropic_compat.py
 
 @router.post("/messages")
 async def anthropic_messages(request: Request, session: AsyncSession = Depends(get_session)):
-    """Anthropic /v1/messages 端点：转换为 OpenAI 格式代理给上游"""
-    auth = request.headers.get("authorization", "")
-    client_key = await proxy_svc.authenticate_client(session, auth)
+    """Anthropic /v1/messages 端点：转换为 OpenAI 格式代理给上游，再转回 Anthropic 响应"""
+    client_key = await proxy_svc.authenticate_client(session, _auth_header(request))
     if not client_key:
         raise HTTPException(401, "Invalid client key")
 
@@ -295,33 +209,34 @@ async def anthropic_messages(request: Request, session: AsyncSession = Depends(g
 
     # Sticky Session：解析
     ip = _client_ip(request)
-    first_msg = _first_user_message(body)
-    is_stream = body.get("stream", False)
+    first_msg = extract_first_user_text(body)
+    is_stream = bool(body.get("stream", False))
     multi_turn = proxy_svc.is_multi_turn(body.get("messages", []))
     session_key = None
-    sticky_provider_id = None
+    sticky_platform_key_id = None
     if multi_turn and first_msg:
         session_key = proxy_svc.StickySessionManager.make_key(ip, first_msg)
         valid_ids = {item.platform_key_id for item in pool.pool_items if item.is_active and item.platform_key_id}
         resolved = proxy_svc.StickySessionManager.resolve(session_key, valid_ids)
         if resolved:
-            sticky_provider_id = resolved[0]
+            sticky_platform_key_id = resolved[0]
 
     ua = request.headers.get("user-agent", "")
     request_id = str(uuid.uuid4())
     client_key_id = client_key.id
-    raw_request_body = json.dumps(body)
-    openai_body = _anthropic_to_openai(body)
+    raw_request_body = json.dumps(body, ensure_ascii=False)
+    openai_body = anthropic_to_openai(body)
     extra_headers = {}
 
     if is_stream:
-        code, gen, meta_container = await proxy_svc.proxy_stream_request(pool, openai_body, sticky_provider_id)
+        code, gen, meta_container = await proxy_svc.proxy_stream_request(pool, openai_body, sticky_platform_key_id)
         if code != 200:
             failure_meta = meta_container or {
                 "latency_ms": 0,
                 "ttft_ms": 0,
                 "error": "upstream_error: all upstreams failed",
             }
+            error_message = failure_meta.get("error") or "All upstreams failed"
             log = proxy_svc.make_log(
                 client_key_id, model, request_id, "failed", failure_meta,
                 ip=ip, ua=ua, request_body=raw_request_body, is_stream=True,
@@ -330,21 +245,30 @@ async def anthropic_messages(request: Request, session: AsyncSession = Depends(g
             await proxy_svc.increment_key_usage(client_key_id, 0)
             await session.commit()
             return JSONResponse(
-                status_code=502,
+                status_code=code,
                 content={
                     "type": "error",
-                    "error": {"type": "upstream_error", "message": failure_meta.get("error", "All upstreams failed")},
+                    "error": {"type": _anthropic_error_type(code), "message": error_message},
                 },
             )
 
         async def stream_with_log():
             yield_buffer = []
-            total_tokens = 0
+            converter = AnthropicStreamConverter(model=model, request_id=request_id)
             try:
+                start_event = converter.start()
+                if start_event:
+                    yield_buffer.append(start_event.encode("utf-8"))
+                    yield start_event
                 async for chunk in gen:
-                    converted = _stream_openai_to_anthropic(chunk, model)
-                    yield_buffer.append(converted)
-                    yield converted
+                    converted = converter.feed(chunk)
+                    if converted:
+                        yield_buffer.append(converted.encode("utf-8"))
+                        yield converted
+                tail = converter.finish()
+                if tail:
+                    yield_buffer.append(tail.encode("utf-8"))
+                    yield tail
             finally:
                 # 见上方 chat_completions 里的同款注释：用 asyncio.shield
                 # 防止客户端提前断流时统计/落库被取消信号打断而静默丢失。
@@ -376,14 +300,13 @@ async def anthropic_messages(request: Request, session: AsyncSession = Depends(g
             headers={"x-request-id": request_id},
         )
     else:
-        code, resp_data, meta = await proxy_svc.proxy_json_request(pool, openai_body, sticky_provider_id)
-        anthropic_resp = _openai_to_anthropic(resp_data, model, request_id)
+        code, resp_data, meta = await proxy_svc.proxy_json_request(pool, openai_body, sticky_platform_key_id)
         log = proxy_svc.make_log(
             client_key_id, model, request_id,
             "success" if code == 200 else "failed",
             meta, ip=ip, ua=ua,
             request_body=raw_request_body,
-            response_body=json.dumps(anthropic_resp)[:5000] if code == 200 else "",
+            response_body=json.dumps(resp_data)[:5000] if code == 200 else "",
             is_stream=False,
         )
         session.add(log)
@@ -393,13 +316,14 @@ async def anthropic_messages(request: Request, session: AsyncSession = Depends(g
             proxy_svc.StickySessionManager.bind(session_key, meta["platform_key_id"], model)
         extra_headers = meta.get("headers", {})
         if code == 200:
+            anthropic_resp = openai_to_anthropic(resp_data, model, request_id)
             return JSONResponse(content=anthropic_resp, headers=extra_headers)
-        err_msg = resp_data.get("error", {}).get("message", "Proxy error")
+        err_msg = (resp_data.get("error") or {}).get("message", "Proxy error")
         return JSONResponse(
             status_code=code,
             content={
                 "type": "error",
-                "error": {"type": "invalid_request_error", "message": err_msg},
+                "error": {"type": _anthropic_error_type(code), "message": err_msg},
             },
             headers=extra_headers,
         )
