@@ -493,6 +493,11 @@ async def _restore_windows():
         for pk_id, model, evtype, value, created in rows:
             if pk_id is None:
                 continue
+            # 事件可能来自已删除的 PlatformKey（它已经不在 platform_keys 表里，
+            # 无法在 _PLATFORM_KEY_STATE 注册）。跳过而不是在后面 KeyError，
+            # 否则删过 Key 的实例重启时整个应用起不来。
+            if pk_id not in _PLATFORM_KEY_STATE:
+                continue
             cts = created
             if cts.tzinfo is None:
                 cts = cts.replace(tzinfo=timezone.utc)
