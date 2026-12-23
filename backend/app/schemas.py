@@ -2,7 +2,20 @@
 from datetime import datetime
 from typing import List, Optional, Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
+
+
+def _mask_secret(raw: Any) -> str:
+    """Mask an upstream secret for API responses.
+
+    Applied through `field_serializer`, so it holds no matter how the model
+    instance was built (ORM via response_model, manual model_validate, nested).
+    Keeps 4 chars on each end so keys stay identifiable, never the full value.
+    """
+    s = raw if isinstance(raw, str) else (str(raw) if raw is not None else '')
+    if len(s) <= 8:
+        return '****'
+    return s[:4] + '...' + s[-4:]
 
 
 # ---------------- Provider ----------------
@@ -35,6 +48,10 @@ class ProviderOut(ProviderBase):
 
     class Config:
         from_attributes = True
+
+    @field_serializer('api_key')
+    def _serialize_api_key(self, value: Any, _info) -> str:
+        return _mask_secret(value)
 
 
 # ---------------- Platform ----------------
@@ -88,12 +105,13 @@ class PlatformKeyOut(BaseModel):
     class Config:
         from_attributes = True
 
-    @classmethod
-    def model_validate(cls, obj, **kwargs):
-        value = super().model_validate(obj, **kwargs)
-        raw = value.api_key or ''
-        value.api_key = raw[:4] + '...' + raw[-4:] if len(raw) > 8 else '****'
-        return value
+    # NOTE: masking must live in a field_serializer, not a model_validate
+    # override. FastAPI builds response_model instances through the core
+    # schema, which never calls model_validate — an override there is silently
+    # bypassed and leaks the plaintext upstream key in the JSON response.
+    @field_serializer('api_key')
+    def _serialize_api_key(self, value: Any, _info) -> str:
+        return _mask_secret(value)
 
 
 # ---------------- PlatformOut (after PlatformKeyOut) ----------------
